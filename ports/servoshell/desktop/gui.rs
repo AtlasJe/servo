@@ -730,13 +730,14 @@ impl Gui {
                             .fixed_pos(egui::pos2(0.0, toolbar_height.get()))
                             .show(ctx, |ui| {
                                 let reveal_button = ui.button("›");
+                                let reveal_clicked = reveal_button.clicked();
                                 reveal_button.widget_info(|| {
                                     let mut info = WidgetInfo::new(Role::Button);
                                     info.label = Some("Mostrar y fijar barra lateral".into());
                                     info
                                 });
                                 reveal_button.on_hover_text("Mostrar barra de pestañas");
-                                if reveal_button.clicked() {
+                                if reveal_clicked {
                                     *sidebar_pinned = true;
                                 }
                             });
