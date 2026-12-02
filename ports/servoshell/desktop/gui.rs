@@ -86,6 +86,12 @@ pub struct Gui {
     /// The text to display in the status bar on the bottom of the window.
     status_text: Option<String>,
 
+    /// Display tabs in a vertical sidebar instead of the top tab strip.
+    side_tabs: bool,
+
+    /// Whether the browser chrome uses egui's dark theme.
+    dark_theme: bool,
+
     pub tooltip: Option<ActiveTooltip>,
 
     /// Whether or not the current `WebView` can navigate backward.
@@ -154,8 +160,8 @@ fn load_cjk_fonts(font_candidates: &[(&str, &str)]) -> FontDefinitions {
         }
     }
 
-    if !loaded_font_names.is_empty() &&
-        let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
+    if !loaded_font_names.is_empty()
+        && let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
     {
         proportional.append(&mut loaded_font_names);
     }
@@ -284,6 +290,8 @@ impl Gui {
             location_dirty: false,
             load_status: LoadStatus::Complete,
             status_text: None,
+            side_tabs: true,
+            dark_theme: false,
             tooltip: None,
             can_go_back: false,
             can_go_forward: false,
@@ -417,6 +425,39 @@ impl Gui {
         tab_frame.end(ui);
     }
 
+    /// Draw a tab in the vertical sidebar.
+    fn browser_side_tab(ui: &mut egui::Ui, window: &ServoShellWindow, webview: WebView) {
+        let label = match (webview.page_title(), webview.url()) {
+            (Some(title), _) if !title.is_empty() => title,
+            (_, Some(url)) => url.to_string(),
+            _ => "New Tab".into(),
+        };
+        let active = window.active_webview().map(|webview| webview.id()) == Some(webview.id());
+
+        ui.horizontal(|ui| {
+            let tab_width = (ui.available_width() - 30.0).max(40.0);
+            let tab = ui
+                .add_sized(
+                    [tab_width, 30.0],
+                    Button::selectable(active, truncate_with_ellipsis(&label, 24)),
+                )
+                .on_hover_text(&label);
+            let close = ui.add_sized([26.0, 30.0], egui::Button::new("×"));
+            close.widget_info(|| {
+                let mut info = WidgetInfo::new(Role::Button);
+                info.label = Some("Cerrar pestaña".into());
+                info
+            });
+
+            if close.clicked() || close.middle_clicked() || tab.middle_clicked() {
+                window
+                    .queue_user_interface_command(UserInterfaceCommand::CloseWebView(webview.id()));
+            } else if tab.clicked() && !active {
+                window.activate_webview(webview.id());
+            }
+        });
+    }
+
     /// Update the user interface, but do not paint the updated state.
     pub(crate) fn update(
         &mut self,
@@ -434,6 +475,8 @@ impl Gui {
             location,
             location_dirty,
             favicon_textures,
+            side_tabs,
+            dark_theme,
             ..
         } = self;
 
@@ -448,6 +491,7 @@ impl Gui {
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
+                let visuals_context = ctx.clone();
                 Panel::top("toolbar").frame(frame).show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
@@ -531,6 +575,21 @@ impl Gui {
                                         );
                                     }
 
+                                    ui.menu_button("⚙", |ui| {
+                                        ui.heading("Configuración");
+                                        ui.separator();
+                                        ui.checkbox(side_tabs, "Pestañas laterales");
+                                        if ui.checkbox(dark_theme, "Tema oscuro").changed() {
+                                            visuals_context.set_visuals(if *dark_theme {
+                                                egui::Visuals::dark()
+                                            } else {
+                                                egui::Visuals::light()
+                                            });
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("Configuración del navegador");
+
                                     let location_id = egui::Id::unique("location_input");
                                     let location_field = ui.add_sized(
                                         ui.available_size(),
@@ -547,16 +606,16 @@ impl Gui {
                                         if cfg!(target_os = "macos") {
                                             i.clone().consume_key(Modifiers::COMMAND, Key::L)
                                         } else {
-                                            i.clone().consume_key(Modifiers::COMMAND, Key::L) ||
-                                                i.clone().consume_key(Modifiers::ALT, Key::D)
+                                            i.clone().consume_key(Modifiers::COMMAND, Key::L)
+                                                || i.clone().consume_key(Modifiers::ALT, Key::D)
                                         }
                                     }) {
                                         // The focus request immediately makes gained_focus return true.
                                         location_field.request_focus();
                                     }
                                     // Select address bar text when it's focused (click or shortcut).
-                                    if location_field.gained_focus() &&
-                                        let Some(mut state) =
+                                    if location_field.gained_focus()
+                                        && let Some(mut state) =
                                             TextEditState::load(ui.ctx(), location_id)
                                     {
                                         // Select the whole input.
@@ -567,8 +626,8 @@ impl Gui {
                                         state.store(ui.ctx(), location_id);
                                     }
                                     // Navigate to address when enter is pressed in the address bar.
-                                    if location_field.lost_focus() &&
-                                        ui.input(|i| i.clone().key_pressed(Key::Enter))
+                                    if location_field.lost_focus()
+                                        && ui.input(|i| i.clone().key_pressed(Key::Enter))
                                     {
                                         window.queue_user_interface_command(
                                             UserInterfaceCommand::Go(location.clone()),
@@ -580,57 +639,85 @@ impl Gui {
                     );
                 });
 
-                // A simple Tab header strip
-                let outer = Panel::top("tabs").show(ctx, |ui| {
-                    // Add scroll for overflowing tabs
-                    egui::ScrollArea::horizontal()
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                ui.available_size(),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    for (id, webview) in window.webviews().into_iter() {
-                                        let favicon = favicon_textures
-                                            .get(&id)
-                                            .map(|(_, favicon)| favicon)
-                                            .copied();
-                                        Self::browser_tab(ui, window, webview, favicon);
-                                    }
+                if *side_tabs {
+                    Panel::left("side_tabs")
+                        .resizable(false)
+                        .default_size(220.0)
+                        .size_range(170.0..=280.0)
+                        .show(ctx, |ui| {
+                            ui.heading("Pestañas");
+                            ui.separator();
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for (_, webview) in window.webviews() {
+                                    Self::browser_side_tab(ui, window, webview);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 32.0],
+                                    egui::Button::new("+  Nueva pestaña"),
+                                )
+                                .clicked()
+                            {
+                                window
+                                    .queue_user_interface_command(UserInterfaceCommand::NewWebView);
+                            }
+                        });
+                    *toolbar_height = Length::new(ctx.available_rect_before_wrap().top());
+                } else {
+                    // A horizontal tab strip, available from the settings menu.
+                    let outer = Panel::top("tabs").show(ctx, |ui| {
+                        egui::ScrollArea::horizontal()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    ui.available_size(),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        for (id, webview) in window.webviews().into_iter() {
+                                            let favicon = favicon_textures
+                                                .get(&id)
+                                                .map(|(_, favicon)| favicon)
+                                                .copied();
+                                            Self::browser_tab(ui, window, webview, favicon);
+                                        }
 
-                                    let new_tab_button = ui.add(Gui::toolbar_button("+"));
-                                    new_tab_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(Role::Button);
-                                        info.label = Some("New tab".into());
-                                        info
-                                    });
-                                    if new_tab_button.clicked() {
-                                        window.queue_user_interface_command(
-                                            UserInterfaceCommand::NewWebView,
-                                        );
-                                    }
+                                        let new_tab_button = ui.add(Gui::toolbar_button("+"));
+                                        new_tab_button.widget_info(|| {
+                                            let mut info = WidgetInfo::new(Role::Button);
+                                            info.label = Some("New tab".into());
+                                            info
+                                        });
+                                        if new_tab_button.clicked() {
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::NewWebView,
+                                            );
+                                        }
 
-                                    let new_window_button = ui.add(Gui::toolbar_button("⊞"));
-                                    new_window_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(Role::Button);
-                                        info.label = Some("New window".into());
-                                        info
-                                    });
-                                    if new_window_button.clicked() {
-                                        let url = Url::parse("servo:newtab")
-                                            .expect("'servo:newtab' should be valid");
-                                        window.queue_user_interface_command(
-                                            UserInterfaceCommand::NewWindow(
-                                                TopLevelWebViewCreationRequest::WithUrl(url),
-                                            ),
-                                        );
-                                    }
-                                },
-                            );
-                        })
-                });
-
-                *toolbar_height = Length::new(outer.response.rect.max.y);
+                                        let new_window_button = ui.add(Gui::toolbar_button("⊞"));
+                                        new_window_button.widget_info(|| {
+                                            let mut info = WidgetInfo::new(Role::Button);
+                                            info.label = Some("New window".into());
+                                            info
+                                        });
+                                        if new_window_button.clicked() {
+                                            let url = Url::parse("servo:newtab")
+                                                .expect("'servo:newtab' should be valid");
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::NewWindow(
+                                                    TopLevelWebViewCreationRequest::WithUrl(url),
+                                                ),
+                                            );
+                                        }
+                                    },
+                                );
+                            })
+                    });
+                    *toolbar_height = Length::new(outer.response.rect.max.y);
+                }
             } else {
                 *toolbar_height = Length::default();
             }
@@ -686,8 +773,8 @@ impl Gui {
             }
 
             let size = Size2D::new(webview_rect.width(), webview_rect.height()) * scale_factor;
-            if let Some(webview) = window.active_webview() &&
-                size != webview.size()
+            if let Some(webview) = window.active_webview()
+                && size != webview.size()
             {
                 // `rect` is sized to just the WebView viewport, which is required by
                 // `OffscreenRenderingContext` See:
@@ -705,8 +792,8 @@ impl Gui {
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
             }
 
-            if let Some(tooltip) = &self.tooltip &&
-                tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
+            if let Some(tooltip) = &self.tooltip
+                && tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
             {
                 egui::Tooltip::always_open(
                     ctx.clone(),
@@ -882,10 +969,10 @@ impl Gui {
         //       because logical OR would short-circuit if any of the functions return true.
         //       We want to ensure that all functions are called. The "bitwise OR" operator
         //       does not short-circuit.
-        self.update_load_status(window) |
-            self.update_location_in_toolbar(window) |
-            self.update_status_text(window) |
-            self.update_can_go_back_and_forward(window)
+        self.update_load_status(window)
+            | self.update_location_in_toolbar(window)
+            | self.update_status_text(window)
+            | self.update_can_go_back_and_forward(window)
     }
 
     /// Returns true if a redraw is required after handling the provided event.
