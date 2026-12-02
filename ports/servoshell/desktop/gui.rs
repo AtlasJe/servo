@@ -61,6 +61,9 @@ use crate::desktop::webview_widget::WebViewWidget;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
 
+const SIDEBAR_WIDTH: f32 = 236.0;
+const SIDEBAR_REVEAL_EDGE: f32 = 8.0;
+
 pub struct ActiveTooltip {
     id: EmbedderControlId,
     webview_id: WebViewId,
@@ -88,6 +91,12 @@ pub struct Gui {
 
     /// Display tabs in a vertical sidebar instead of the top tab strip.
     side_tabs: bool,
+
+    /// Keep the vertical tab sidebar open instead of revealing it only on hover.
+    sidebar_pinned: bool,
+
+    /// Tracks whether the pointer is currently keeping an unpinned sidebar open.
+    sidebar_hover_visible: bool,
 
     /// Whether the browser chrome uses egui's dark theme.
     dark_theme: bool,
@@ -291,6 +300,8 @@ impl Gui {
             load_status: LoadStatus::Complete,
             status_text: None,
             side_tabs: true,
+            sidebar_pinned: true,
+            sidebar_hover_visible: false,
             dark_theme: false,
             tooltip: None,
             can_go_back: false,
@@ -435,7 +446,9 @@ impl Gui {
         let active = window.active_webview().map(|webview| webview.id()) == Some(webview.id());
 
         ui.horizontal(|ui| {
-            let tab_width = (ui.available_width() - 30.0).max(40.0);
+            let close_width = 28.0;
+            let spacing = ui.spacing().item_spacing.x;
+            let tab_width = (ui.available_width() - close_width - spacing).max(40.0);
             let tab = ui
                 .add_sized(
                     [tab_width, 30.0],
@@ -476,6 +489,8 @@ impl Gui {
             location_dirty,
             favicon_textures,
             side_tabs,
+            sidebar_pinned,
+            sidebar_hover_visible,
             dark_theme,
             ..
         } = self;
@@ -488,6 +503,21 @@ impl Gui {
             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443
             // Show toolbar unless fullscreen is from document (web API)
             if !headed_window.is_fullscreen_from_document() {
+                let pointer_pos = ctx.input(|input| input.pointer.hover_pos());
+                let pointer_over_sidebar = pointer_pos.is_some_and(|position| {
+                    position.x >= 0.0
+                        && position.x <= SIDEBAR_WIDTH
+                        && position.y > toolbar_height.get()
+                });
+                let pointer_on_reveal_edge = pointer_pos.is_some_and(|position| {
+                    position.x <= SIDEBAR_REVEAL_EDGE && position.y > toolbar_height.get()
+                });
+                let show_sidebar = *side_tabs
+                    && (*sidebar_pinned
+                        || pointer_on_reveal_edge
+                        || (*sidebar_hover_visible && pointer_over_sidebar));
+                *sidebar_hover_visible = show_sidebar && pointer_over_sidebar;
+
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
@@ -639,13 +669,42 @@ impl Gui {
                     );
                 });
 
-                if *side_tabs {
+                if show_sidebar {
                     Panel::left("side_tabs")
                         .resizable(false)
-                        .default_size(220.0)
-                        .size_range(170.0..=280.0)
+                        .default_size(SIDEBAR_WIDTH)
                         .show(ctx, |ui| {
-                            ui.heading("Pestañas");
+                            ui.horizontal(|ui| {
+                                ui.heading("Pestañas");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let label =
+                                            if *sidebar_pinned { "Ocultar" } else { "Fijar" };
+                                        let pin_button =
+                                            ui.button(label).on_hover_text(if *sidebar_pinned {
+                                                "Ocultar hasta acercar el cursor"
+                                            } else {
+                                                "Mantener abierta la barra lateral"
+                                            });
+                                        pin_button.widget_info(|| {
+                                            let mut info = WidgetInfo::new(Role::Button);
+                                            info.label = Some(
+                                                if *sidebar_pinned {
+                                                    "Ocultar barra lateral"
+                                                } else {
+                                                    "Fijar barra lateral"
+                                                }
+                                                .into(),
+                                            );
+                                            info
+                                        });
+                                        if pin_button.clicked() {
+                                            *sidebar_pinned = !*sidebar_pinned;
+                                        }
+                                    },
+                                );
+                            });
                             ui.separator();
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 for (_, webview) in window.webviews() {
@@ -664,6 +723,24 @@ impl Gui {
                                     .queue_user_interface_command(UserInterfaceCommand::NewWebView);
                             }
                         });
+                    *toolbar_height = Length::new(ctx.available_rect_before_wrap().top());
+                } else if *side_tabs {
+                    if !*sidebar_pinned {
+                        egui::Area::new(Id::unique("sidebar_reveal_handle"))
+                            .fixed_pos(egui::pos2(0.0, toolbar_height.get()))
+                            .show(ctx, |ui| {
+                                let reveal_button = ui.button("›");
+                                reveal_button.widget_info(|| {
+                                    let mut info = WidgetInfo::new(Role::Button);
+                                    info.label = Some("Mostrar y fijar barra lateral".into());
+                                    info
+                                });
+                                reveal_button.on_hover_text("Mostrar barra de pestañas");
+                                if reveal_button.clicked() {
+                                    *sidebar_pinned = true;
+                                }
+                            });
+                    }
                     *toolbar_height = Length::new(ctx.available_rect_before_wrap().top());
                 } else {
                     // A horizontal tab strip, available from the settings menu.
